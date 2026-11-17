@@ -1,0 +1,28 @@
+# Local assistant instructions (kept out of the repo)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+
+# Generated test output and media
+fixtures/out/
+*.mp4
+*.mov
+*.mkv
+*.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node / TypeScript (note: *.ts is NOT ignored, TypeScript sources use it)
+node_modules/
+dist/
+
+# Rust
+target/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
