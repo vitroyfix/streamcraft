@@ -338,7 +338,8 @@ function pcrOffset(buf: Uint8Array, base: number): number | null {
   const afc = (buf[base + 3]! >> 4) & 0x03;
   if (afc !== 2 && afc !== 3) return null;
   const adaptLen = buf[base + 4]!;
-  if (adaptLen === 0) return null;
+  // Need flags byte + 6 PCR bytes (adaptation_field_length >= 7).
+  if (adaptLen < 7) return null;
   const flags = buf[base + 5]!;
   if ((flags & 0x10) === 0) return null;
   return base + 6;
