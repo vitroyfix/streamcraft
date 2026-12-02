@@ -1,0 +1,19 @@
+{
+  "name": "@streamcraft/stream-utils",
+  "version": "0.1.0",
+  "description": "PNG carrier decoder and MPEG-TS timestamp repair (pure TypeScript)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test --experimental-strip-types test/index.test.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "license": "MIT"
+}
