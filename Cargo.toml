@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stream-core",
+    "crates/stream-wasm",
+    "inspect/rust",
+    "repair/rust",
+    "encode/rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

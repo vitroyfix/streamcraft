@@ -1,0 +1,13 @@
+[package]
+name = "encode-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PNG carrier pack/unpack (Rust CLI)"
+
+[[bin]]
+name = "encode-rust"
+path = "src/main.rs"
+
+[dependencies]
+stream-core = { path = "../../crates/stream-core" }

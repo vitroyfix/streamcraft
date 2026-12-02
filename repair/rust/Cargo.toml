@@ -1,0 +1,13 @@
+[package]
+name = "repair-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MPEG-TS timestamp jump repair (Rust CLI)"
+
+[[bin]]
+name = "repair-rust"
+path = "src/main.rs"
+
+[dependencies]
+stream-core = { path = "../../crates/stream-core" }

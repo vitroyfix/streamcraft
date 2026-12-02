@@ -1,0 +1,13 @@
+[package]
+name = "inspect-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PTS/DTS/PCR timeline inspector (Rust CLI)"
+
+[[bin]]
+name = "inspect-rust"
+path = "src/main.rs"
+
+[dependencies]
+stream-core = { path = "../../crates/stream-core" }
