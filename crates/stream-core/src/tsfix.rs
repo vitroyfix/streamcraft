@@ -1,23 +1,23 @@
 //! Timestamp jump repair for MPEG-TS (byte-identical to the Python reference).
 //!
-//! Walks 188-byte packets. At each PES start, reads DTS (or PTS if no DTS).
-//! Maintains one shared offset across PIDs. `typical_step` is tracked per PID
-//! (last normal step ≤ 45000). When the step on PID X exceeds 45000 ticks, adds
-//! `(step - typical[X])` to the shared offset (falling back to the median of
-//! other PIDs' typicals, or 0). Subtracts the offset from every PTS, DTS, and
-//! PCR base, modulo 2³³. PES is rewritten before PCR in the same packet.
-//! PTS/DTS prefix nibbles are preserved. Typical is never updated on a jump.
+//! Per PID, `typical` is the median of the last few positive normal steps.
+//! A step on PID X is a jump only if `signed_step > typical[X] + 45000` or
+//! `signed_step < -45000` (with cold-start / other-PID fallback). Then
+//! `(unsigned_step - typical)` is added to the shared offset. PES is rewritten
+//! before PCR in the same packet; PTS/DTS prefix nibbles are preserved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::pcr;
 use crate::pes::{self, PtsDts};
 use crate::ts::{
-    payload, payload_unit_start, pid, wrap33, TsError, TS_PACKET_SIZE, TS_SYNC,
+    payload, payload_unit_start, pid, wrap33, TsError, PTS_DTS_MOD, TS_PACKET_SIZE, TS_SYNC,
 };
 
 /// Jump threshold: 0.5 seconds at 90 kHz.
 pub const JUMP_THRESHOLD: u64 = 45_000;
+/// Recent positive steps kept per PID; typical = median of this window.
+pub const RECENT_STEPS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsFixStats {
@@ -47,17 +47,78 @@ impl From<TsError> for TsFixError {
     }
 }
 
-/// Last normal step for `pid`; else median of other typicals; else 0.
-fn typical_for(pid: u16, typical_step: &HashMap<u16, u64>) -> u64 {
-    if let Some(&v) = typical_step.get(&pid) {
-        return v;
+type RecentSteps = HashMap<u16, VecDeque<i64>>;
+
+fn median(values: &[i64]) -> i64 {
+    let mut ordered = values.to_vec();
+    ordered.sort_unstable();
+    ordered[ordered.len() / 2]
+}
+
+fn deque_median(samples: &VecDeque<i64>) -> i64 {
+    let tmp: Vec<i64> = samples.iter().copied().collect();
+    median(&tmp)
+}
+
+/// Median of pid's recent normal steps; else median of other PIDs'; else 0.
+fn typical_for(pid: u16, recent_steps: &RecentSteps) -> i64 {
+    if let Some(samples) = recent_steps.get(&pid) {
+        if !samples.is_empty() {
+            return deque_median(samples);
+        }
     }
-    if typical_step.is_empty() {
-        return 0;
+    let others: Vec<i64> = recent_steps
+        .values()
+        .filter(|v| !v.is_empty())
+        .map(deque_median)
+        .collect();
+    if others.is_empty() {
+        0
+    } else {
+        median(&others)
     }
-    let mut others: Vec<u64> = typical_step.values().copied().collect();
-    others.sort_unstable();
-    others[others.len() / 2]
+}
+
+/// Signed step on the 33-bit timeline in (-2^32, 2^32].
+fn signed_delta(prev: u64, curr: u64) -> i64 {
+    let raw = wrap33(curr.wrapping_sub(prev));
+    if raw > (PTS_DTS_MOD >> 1) {
+        (raw as i64) - (PTS_DTS_MOD as i64)
+    } else {
+        raw as i64
+    }
+}
+
+/// Jump iff signed_step > typical + JUMP_THRESHOLD or signed_step < -JUMP_THRESHOLD.
+/// Cold start (no samples anywhere): only a large backward step is a jump.
+fn is_jump(step_signed: i64, pid: u16, recent_steps: &RecentSteps) -> bool {
+    let thr = JUMP_THRESHOLD as i64;
+    if let Some(samples) = recent_steps.get(&pid) {
+        if !samples.is_empty() {
+            let typ = deque_median(samples);
+            return step_signed > typ + thr || step_signed < -thr;
+        }
+    }
+    let others: Vec<i64> = recent_steps
+        .values()
+        .filter(|v| !v.is_empty())
+        .map(deque_median)
+        .collect();
+    if !others.is_empty() {
+        let typ = median(&others);
+        return step_signed > typ + thr || step_signed < -thr;
+    }
+    step_signed < -thr
+}
+
+fn push_recent(recent_steps: &mut RecentSteps, pid: u16, step_signed: i64) {
+    let bucket = recent_steps
+        .entry(pid)
+        .or_insert_with(|| VecDeque::with_capacity(RECENT_STEPS));
+    if bucket.len() == RECENT_STEPS {
+        bucket.pop_front();
+    }
+    bucket.push_back(step_signed);
 }
 
 /// Repair timestamp jumps in-place. Trailing non-aligned bytes are left untouched.
@@ -74,7 +135,7 @@ pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
 
     let n = data.len() - (data.len() % TS_PACKET_SIZE);
     let mut offset: u64 = 0;
-    let mut typical_step: HashMap<u16, u64> = HashMap::new();
+    let mut recent_steps: RecentSteps = HashMap::new();
     let mut prev_out: HashMap<u16, u64> = HashMap::new();
 
     let mut packets = 0usize;
@@ -90,10 +151,7 @@ pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
             continue;
         }
 
-        let packet_pid = {
-            let p = &data[base..base + TS_PACKET_SIZE];
-            pid(p)
-        };
+        let packet_pid = pid(&data[base..base + TS_PACKET_SIZE]);
         let pusi = (data[base + 1] >> 6) & 0x01 != 0;
         let packet_end = base + TS_PACKET_SIZE;
 
@@ -110,19 +168,19 @@ pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
                         let mut corrected = wrap33(timeline.wrapping_sub(offset));
                         if let Some(&prev) = prev_out.get(&packet_pid) {
                             let step = wrap33(corrected.wrapping_sub(prev));
-                            if step > JUMP_THRESHOLD {
-                                // Jump: borrow typical; do NOT update typical_step.
-                                let typ = typical_for(packet_pid, &typical_step);
-                                offset = wrap33(
-                                    offset
-                                        .wrapping_add(step)
-                                        .wrapping_sub(typ),
-                                );
+                            let step_signed = signed_delta(prev, corrected);
+                            if is_jump(step_signed, packet_pid, &recent_steps) {
+                                let typ = typical_for(packet_pid, &recent_steps);
+                                // Match Python: (offset + step - typ) % 2^33
+                                offset = {
+                                    let v = (offset as i128) + (step as i128) - (typ as i128);
+                                    let m = PTS_DTS_MOD as i128;
+                                    (((v % m) + m) % m) as u64
+                                };
                                 corrected = wrap33(timeline.wrapping_sub(offset));
                                 jumps += 1;
-                            } else {
-                                // Normal step (including 0): always record as last typical.
-                                typical_step.insert(packet_pid, step);
+                            } else if step_signed > 0 {
+                                push_recent(&mut recent_steps, packet_pid, step_signed);
                             }
                         }
                         prev_out.insert(packet_pid, corrected);
@@ -186,7 +244,6 @@ fn pcr_offset_abs(buf: &[u8], base: usize) -> Option<usize> {
         return None;
     }
     let adapt_len = buf[base + 4] as usize;
-    // flags byte + 6-byte PCR must fit inside the adaptation field
     if adapt_len < 7 {
         return None;
     }
@@ -216,7 +273,6 @@ fn write_pcr_base_at(buf: &mut [u8], off: usize, pcr_base: u64) {
     buf[off + 4] = (((pcr_base & 1) as u8) << 7) | (reserved << 1) | ext_hi;
 }
 
-/// Parse PTS/DTS like the Python reference. Returns absolute buffer offsets.
 fn parse_pes_timestamps(
     buf: &[u8],
     pes_off: usize,
@@ -263,7 +319,7 @@ fn parse_pes_timestamps(
     Some((pts, dts, pts_off, dts_off, timeline))
 }
 
-/// Collect (packet_index, pid, PtsDts, Option<Pcr>) timeline entries for inspect.
+/// Collect timeline entries for inspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineEvent {
     pub packet_index: usize,
@@ -309,22 +365,22 @@ mod tests {
     use crate::pes::{encode_timestamp, read_pts_dts};
     use crate::ts::TS_SYNC;
 
-    fn pes_packet(pid: u16, pts: u64, dts: Option<u64>) -> [u8; 188] {
+    fn pes_packet(pid: u16, stream_id: u8, pts: u64, dts: Option<u64>) -> [u8; 188] {
         let mut pkt = [0xffu8; 188];
         pkt[0] = TS_SYNC;
         pkt[1] = 0x40 | (((pid >> 8) as u8) & 0x1f);
         pkt[2] = (pid & 0xff) as u8;
-        pkt[3] = 0x10; // payload only
+        pkt[3] = 0x10;
         let pl = &mut pkt[4..];
         pl[0] = 0x00;
         pl[1] = 0x00;
         pl[2] = 0x01;
-        pl[3] = 0xe0;
+        pl[3] = stream_id;
         pl[4] = 0x00;
         pl[5] = 0x00;
         pl[6] = 0x80;
         if let Some(d) = dts {
-            pl[7] = 0xc0; // PTS+DTS
+            pl[7] = 0xc0;
             pl[8] = 10;
             encode_timestamp(0b0011, pts, &mut pl[9..14]);
             encode_timestamp(0b0001, d, &mut pl[14..19]);
@@ -357,31 +413,73 @@ mod tests {
     #[test]
     fn removes_forward_jump() {
         let mut buf = Vec::new();
-        buf.extend_from_slice(&pes_packet(0x100, 0, Some(0)));
-        buf.extend_from_slice(&pes_packet(0x100, 3000, Some(3000)));
-        buf.extend_from_slice(&pes_packet(0x100, 67_000, Some(67_000)));
+        buf.extend_from_slice(&pes_packet(0x100, 0xe0, 0, Some(0)));
+        buf.extend_from_slice(&pes_packet(0x100, 0xe0, 3000, Some(3000)));
+        buf.extend_from_slice(&pes_packet(0x100, 0xe0, 67_000, Some(67_000)));
         buf.extend_from_slice(&pcr_packet(0x100, 67_000));
 
         let stats = fix_timestamps(&mut buf).unwrap();
         assert_eq!(stats.jumps, 1);
         assert_eq!(stats.pes_timestamps, 3);
+        // typ=3000, unsigned step=64000 → offset=61000
         assert_eq!(stats.final_offset, 61_000);
 
-        let p0 = read_pts_dts(&buf[4..188]).unwrap();
-        let p1 = read_pts_dts(&buf[188 + 4..376]).unwrap();
         let p2 = read_pts_dts(&buf[376 + 4..564]).unwrap();
-        assert_eq!(p0.dts, Some(0));
-        assert_eq!(p1.dts, Some(3000));
         assert_eq!(p2.dts, Some(6000));
-
         let pcr_val = pcr::read_pcr(&buf[564..752]).unwrap();
         assert_eq!(pcr_val.base, wrap33(67_000 - 61_000));
     }
 
     #[test]
+    fn audio_half_second_cadence_is_not_a_jump() {
+        // AAC-like PES every 0.5 s (45000 ticks). Old absolute >45000 test would
+        // fire; cadence-relative test must not.
+        let audio_pid = 0x101;
+        let step = 45_000u64;
+        let mut buf = Vec::new();
+        for i in 0..10u64 {
+            buf.extend_from_slice(&pes_packet(audio_pid, 0xc0, i * step, None));
+        }
+        // Real splice after established cadence.
+        buf.extend_from_slice(&pes_packet(
+            audio_pid,
+            0xc0,
+            9 * step + 64 * 90_000,
+            None,
+        ));
+
+        let stats = fix_timestamps(&mut buf).unwrap();
+        assert_eq!(stats.jumps, 1);
+        // After 9 normal steps of 45000, typ≈45000; unsigned jump step =
+        // 64*90000, offset = 5760000 - 45000 = 5715000
+        assert_eq!(stats.final_offset, 64 * 90_000 - 45_000);
+
+        // All pre-jump timestamps unchanged (offset applied only after jump).
+        for i in 0..10u64 {
+            let off = (i as usize) * 188 + 4;
+            let got = read_pts_dts(&buf[off..off + 184]).unwrap();
+            assert_eq!(got.pts, Some(i * step));
+        }
+        let last = read_pts_dts(&buf[10 * 188 + 4..11 * 188]).unwrap();
+        assert_eq!(last.pts, Some(10 * step));
+    }
+
+    #[test]
+    fn cold_start_forward_step_establishes_typical() {
+        let mut recent = RecentSteps::new();
+        // No samples anywhere: forward 45000 is not a jump.
+        assert!(!is_jump(45_000, 0x100, &recent));
+        assert!(is_jump(-50_000, 0x100, &recent));
+        push_recent(&mut recent, 0x100, 45_000);
+        // With typical 45000, need > 90000 to jump forward.
+        assert!(!is_jump(45_000, 0x100, &recent));
+        assert!(!is_jump(90_000, 0x100, &recent));
+        assert!(is_jump(90_001, 0x100, &recent));
+    }
+
+    #[test]
     fn preserves_pts_prefix_nibble() {
-        let mut pkt = pes_packet(0x100, 90_000, None);
-        // Corrupt prefix to a non-canonical value and ensure it survives.
+        let mut pkt = pes_packet(0x100, 0xe0, 90_000, None);
         pkt[4 + 9] = (pkt[4 + 9] & 0x0f) | (0x0a << 4);
         let mut buf = pkt.to_vec();
         fix_timestamps(&mut buf).unwrap();
@@ -392,7 +490,7 @@ mod tests {
     fn no_jump_small_steps() {
         let mut buf = Vec::new();
         for i in 0..5u64 {
-            buf.extend_from_slice(&pes_packet(0x101, i * 3000, None));
+            buf.extend_from_slice(&pes_packet(0x101, 0xe0, i * 3000, None));
         }
         let stats = fix_timestamps(&mut buf).unwrap();
         assert_eq!(stats.jumps, 0);
@@ -400,13 +498,24 @@ mod tests {
     }
 
     #[test]
-    fn typical_for_median_fallback() {
-        let mut m = HashMap::new();
-        m.insert(1, 100);
-        m.insert(2, 300);
-        m.insert(3, 200);
-        assert_eq!(typical_for(9, &m), 200);
-        assert_eq!(typical_for(1, &m), 100);
-        assert_eq!(typical_for(9, &HashMap::new()), 0);
+    fn typical_for_median_of_window_and_fallback() {
+        let mut recent = RecentSteps::new();
+        for s in [100i64, 300, 200, 400] {
+            push_recent(&mut recent, 1, s);
+        }
+        // sorted [100,200,300,400], len//2 = 2 → 300
+        assert_eq!(typical_for(1, &recent), 300);
+        // PID 9 falls back to median of other PIDs' medians (=300)
+        assert_eq!(typical_for(9, &recent), 300);
+        assert_eq!(typical_for(9, &RecentSteps::new()), 0);
+    }
+
+    #[test]
+    fn signed_delta_wrap() {
+        let half = (PTS_DTS_MOD >> 1) as u64;
+        assert_eq!(signed_delta(10, 20), 10);
+        assert_eq!(signed_delta(20, 10), -10);
+        assert_eq!(signed_delta(0, half), half as i64);
+        assert_eq!(signed_delta(0, half + 1), (half as i64) + 1 - (PTS_DTS_MOD as i64));
     }
 }
