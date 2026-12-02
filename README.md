@@ -5,122 +5,274 @@
 <h1 align="center">Streamcraft</h1>
 
 <p align="center">
-  Inspect, repair, and build MPEG-TS / HLS / MP4 streams at the byte level.<br>
+  Inspect, repair, and pack MPEG-TS / MP4 streams at the byte level.<br>
   Python · TypeScript · Rust
 </p>
 
 ---
 
-> **Status: early development.** The folder layout is in place, but most files are still empty placeholders. Nothing in the roadmap below works yet unless its box is ticked.
+Streamcraft is a small toolkit for working on MPEG-TS and MP4 streams one packet (or one frame) at a time. The Python scripts are the reference implementation (standard library only). The TypeScript package `@streamcraft/stream-utils` and the Rust crate `stream-core` (with `inspect-rust`, `repair-rust`, and `encode-rust` CLIs) are ports that must match Python byte for byte.
 
-## What it is for
+## Features
 
-Streamcraft is a set of small tools for working on video streams one packet at a time:
+### Inspect
 
-- **Inspect**: read PTS/DTS/PCR timelines from MPEG-TS input, and measure per-frame durations in the MP4 output.
-- **Repair**: find timestamp jumps in MPEG-TS and remove them, then remux to MP4 without re-encoding.
-- **Encode**: pack MPEG-TS segments into a PNG-frame "carrier" MP4 and unpack them again, byte for byte.
+- `inspect/python/diag_pts.py` — walk an MPEG-TS file and report per-PID PES PTS/DTS steps and PCR samples; flag steps above 45000 ticks (0.5 s at 90 kHz). Optional `--json`.
+- `inspect/python/diag_out.py` — parse an MP4 `moov`/`stts` tree and report per-sample durations, modal duration, and outliers. Optional `--json` and `--ffprobe`.
 
-The reference implementation is Python using only the standard library. The TypeScript package and the Rust crates are ports that must produce byte-identical output.
+### Repair
 
-## Why timestamp jumps matter
+- `repair/python/tsfix.py` — remove large PTS/DTS/PCR jumps from an MPEG-TS file in place (same packet count).
+- `repair/python/fix_video.py` — run `tsfix`, then remux to MP4 with ffmpeg stream copy (`-c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero -movflags +faststart`).
 
-MP4 stores a duration for every frame. If the DTS in an MPEG-TS stream suddenly jumps forward by 64 seconds, a plain remux turns that gap into a single frame that lasts 64 seconds, and playback looks frozen.
+### Encode (PNG carrier)
 
-`tsfix` handles this by walking the 188-byte TS packets and reading the DTS (or PTS when there is no DTS) at each PES start. It keeps one shared offset. When the step between timestamps goes above 45000 ticks (0.5 s at 90 kHz), it adds the excess over the typical step to the offset. It then subtracts that offset from every PTS, DTS, and PCR base, wrapping modulo 2³³.
+- `encode/python/pack_png_ts.py pack` — gzip each MPEG-TS segment, embed it in 8-bit RGB PNG frame pixels (`TIKTIKPX` carrier layout), and assemble a lossless PNG-codec MP4.
+- `encode/python/pack_png_ts.py unpack` — extract PNG frames with `ffmpeg -c copy`, decode pixels with our own unfilter code, and write the original segment bytes.
 
-## Repository layout
+### TypeScript
 
-```
-inspect/            timeline and output diagnostics   (python/, rust/)
-repair/             timestamp repair and remux        (python/, rust/)
-encode/             PNG carrier packing               (python/, rust/)
-packages/
-  stream-utils/     TypeScript package (Node 22.6+ and browser, no runtime deps)
-crates/
-  stream-core/      pure Rust core
-  stream-wasm/      thin WebAssembly wrapper around stream-core
-tests/              round-trip and cross-language tests
-fixtures/           synthetic test stream generator (generated output is never committed)
-notes/              debugging log and format notes
-```
+Package `@streamcraft/stream-utils` (Node 22.6+, no runtime dependencies) exports:
+
+- `fixTimestamps` — MPEG-TS jump repair (Python-compatible)
+- `decodePng` — 8-bit RGB PNG decode (IDAT concat, inflate, filters 0–4)
+- `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment
+
+### Rust
+
+- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix`, and PNG carrier codec
+- CLIs (built with `cargo build --workspace`): `inspect-rust`, `repair-rust`, `encode-rust`
+- `crates/stream-wasm` — thin `wasm-bindgen` wrapper; compiles natively, wasm32 build not yet verified
+
+`repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python carrier frames byte for byte, and Python decodes Rust-packed carriers.
 
 ## Requirements
 
 - Python 3.10+
-- `ffmpeg` and `ffprobe` on your `PATH`
+- `ffmpeg` and `ffprobe` on `PATH`
 - Node.js 22.6+ (for `packages/stream-utils`)
-- A stable Rust toolchain (for `crates/`)
+- A stable Rust toolchain (required for `make test`)
+
+## Quick start
+
+```sh
+# Synthetic MPEG-TS with known timestamp damage → fixtures/out/
+make fixtures
+
+# Builds and tests Python, TypeScript, and Rust
+make test
+```
+
+Example `make fixtures` result:
+
+```text
+Generating synthetic MPEG-TS fixtures into .../fixtures/out
+  clean.ts      — continuous timeline (~3 s)
+  jump_64s.ts   — one forward DTS/PTS jump of ~64 s after ~1.5 s
+  jump_0p6s.ts  — one forward jump of ~0.6 s (just above the 0.5 s threshold)
+```
 
 ## Usage
 
-These commands are the intended interface. They will work as each roadmap item lands.
+### Inspect a damaged MPEG-TS timeline
 
 ```sh
-# Generate a synthetic test stream with known damage
-./fixtures/make_test_stream.sh
-
-# Run every test
-make test
-
-# Python tests only
-python3 -m unittest discover -s tests -v
+python3 inspect/python/diag_pts.py fixtures/out/jump_0p6s.ts
 ```
 
-Remuxing a repaired stream uses stream copy, with no re-encoding:
+```text
+MPEG-TS timeline (clock=90000 Hz, jump > 45000 ticks)
+
+PES PID 256 (76 samples)
+     idx          PTS          DTS         step   jump
+     ...
+     266       135290            -         3600
+     274       187200            -        51910    YES
+     ...
+Total jumps flagged: 3
+```
+
+JSON form:
 
 ```sh
-ffmpeg -f mpegts -i in.ts -c copy -bsf:a aac_adtstoasc \
-       -avoid_negative_ts make_zero -movflags +faststart out.mp4
+python3 inspect/python/diag_pts.py --json fixtures/out/jump_0p6s.ts
 ```
+
+### Repair timestamps, then check the MP4
+
+```sh
+python3 repair/python/tsfix.py fixtures/out/jump_0p6s.ts fixtures/out/jump_0p6s.fixed.ts
+python3 inspect/python/diag_pts.py fixtures/out/jump_0p6s.fixed.ts
+# → Total jumps flagged: 0
+
+python3 repair/python/fix_video.py fixtures/out/jump_0p6s.ts fixtures/out/jump_0p6s.fixed.mp4
+python3 inspect/python/diag_out.py fixtures/out/jump_0p6s.fixed.mp4
+```
+
+```text
+Track 1: timescale=90000, samples=76, modal_duration=3600, outliers=0
+Track 2: timescale=44100, samples=132, modal_duration=1024, outliers=1
+```
+
+The Track 2 outlier is a single ~7 ms audio frame (1354 vs 1024 samples) at the splice. That is expected: the shared offset keeps audio and video in sync, and the two synthetic halves were encoded separately.
+
+A plain remux of the same damaged input keeps the long frame:
+
+```sh
+ffmpeg -y -f mpegts -i fixtures/out/jump_0p6s.ts -c copy -bsf:a aac_adtstoasc \
+  -avoid_negative_ts make_zero -movflags +faststart fixtures/out/jump_0p6s.plain.mp4
+python3 inspect/python/diag_out.py fixtures/out/jump_0p6s.plain.mp4
+```
+
+```text
+Track 1: timescale=90000, samples=76, modal_duration=3600, outliers=1
+      37        51910       0.576778      YES
+```
+
+### Pack / unpack PNG carrier MP4s
+
+```sh
+python3 encode/python/pack_png_ts.py pack -o fixtures/out/carrier.mp4 \
+  fixtures/out/jump_64s.ts fixtures/out/clean.ts
+
+python3 encode/python/pack_png_ts.py unpack -o fixtures/out/unpacked \
+  fixtures/out/carrier.mp4
+# → fixtures/out/unpacked/segment_000000.ts
+# → fixtures/out/unpacked/segment_000001.ts  (byte-identical to the inputs)
+```
+
+`pack` options: `-o/--output`, `--width`, `--height`, `--filter {0,1,2,3,4}`, `--fps` (default 1).  
+`unpack` options: `-o/--output` (a `.ts` file for one segment, or a directory for many).
+
+### Rust CLIs
+
+After `cargo build --workspace`:
+
+```sh
+./target/debug/inspect-rust fixtures/out/jump_0p6s.ts
+# Print PTS/DTS/PCR timeline events from an MPEG-TS file.
+
+./target/debug/repair-rust fixtures/out/jump_0p6s.ts fixtures/out/jump_0p6s.rust.ts
+# Remove large PTS/DTS/PCR jumps using the Streamcraft tsfix algorithm.
+
+./target/debug/encode-rust pack [--width N] fixtures/out/clean.ts fixtures/out/clean.png
+./target/debug/encode-rust unpack fixtures/out/clean.png fixtures/out/clean.from_png.ts
+```
+
+### Cross-language fixtures
+
+```sh
+python3 tests/make_cross_fixtures.py -o fixtures/out/cross
+```
+
+Writes deterministic synthetic `.ts` / `.png` inputs and Python reference outputs for TypeScript and Rust byte-identical checks.
+
+## How `tsfix` works
+
+MPEG-TS timestamps are 33-bit values at 90 kHz. MP4 stores a duration for every sample; a sudden DTS jump of 0.6 s (or 64 s) becomes one frozen frame of that length after a remux.
+
+`tsfix` walks the file in 188-byte packets and, at each PES start, reads **DTS** (or **PTS** when there is no DTS). It keeps:
+
+- one **shared offset** across all PIDs
+- a **per-PID** previous corrected timestamp and **per-PID typical step** (last normal delta)
+
+When the step on PID X exceeds **45000 ticks** (0.5 s), it adds `(step - typical_step[X])` to the shared offset (falling back to another PID’s typical step, or 0, if X has none yet). It then subtracts that offset from every **PTS**, **DTS**, and **PCR base**, wrapping modulo **2³³**. Packet count is unchanged; PTS/DTS prefix nibbles are preserved.
+
+### Worked example
+
+At 25 fps the normal video step is 3600 ticks. Suppose the last good PTS on the video PID is `135290`, and the next PES jumps to `187200`:
+
+| Quantity | Value |
+|----------|------:|
+| Raw step | `187200 − 135290 = 51910` (> 45000 → jump) |
+| Typical step | `3600` |
+| Offset increase | `51910 − 3600 = 48310` |
+| Corrected PTS | `(187200 − 48310) mod 2³³ = 138890` |
+| Restored step | `138890 − 135290 = 3600` |
+
+Audio on another PID sees the same shared offset at the splice, so A/V stay aligned without borrowing the wrong cadence for the restored delta.
+
+## Important: ffmpeg 8 and large jumps
+
+ffmpeg 8’s MPEG-TS demuxer applies a discontinuity threshold on the order of ~10 s. A **plain remux** of `jump_64s.ts` therefore silently heals the ~64 s gap, so the freeze never appears in the MP4. Measured on this tree:
+
+| Input | Remux flags | Notable `diag_out` sample |
+|-------|-------------|---------------------------|
+| `jump_0p6s.ts` | plain (`-c copy` …) | duration `51910` ticks (~0.577 s) |
+| `jump_64s.ts` | plain | large gap healed (no ~64 s frame) |
+| `jump_64s.ts` | add `-copyts` | duration `5757910` ticks (~63.98 s) |
+
+Tests and demos that need to *show* a long frame on a 64 s fixture must remux with `-copyts`. The ~0.6 s fixture (`jump_0p6s.ts`) stays below ffmpeg’s heal threshold, so a plain remux still shows the damage — that is what `fix_video` / `diag_out` checks use for the “before” case. After `tsfix`, `fix_video`’s normal remux (no `-copyts`) is correct because the jump is already gone.
 
 ## PNG carrier format
 
-The carrier is an MP4 whose video track is made of PNG frames. Each frame's pixel data (8-bit RGB, non-interlaced) contains:
+The carrier is an MP4 whose video track is made of PNG frames. Each frame’s pixel data (8-bit RGB, non-interlaced) contains:
 
-| Bytes | Content                                   |
-|-------|-------------------------------------------|
-| 8     | Magic `TIKTIKPX`                          |
-| 4     | Payload length, big-endian                |
-| n     | Gzip blob holding one MPEG-TS segment     |
-| …     | Zero padding to the end of the frame      |
+| Bytes | Content |
+|------:|---------|
+| 8 | Magic `TIKTIKPX` |
+| 4 | Payload length, big-endian |
+| n | Gzip blob holding one MPEG-TS segment (`mtime=0` for determinism) |
+| … | Zero padding to the end of the frame |
 
-Frames are decoded exactly: IDAT chunks are concatenated, inflated with zlib, and unfiltered (filter types 0–4) by our own code. Browser canvas is never used, because colour management can change pixel values.
+All frames in one carrier share the same width/height (sized for the largest segment). Frames are decoded exactly: IDAT chunks are concatenated, inflated with zlib, and unfiltered (types 0–4) by our own code — never via browser canvas, which can alter pixel values under colour management.
+
+## Testing
+
+```sh
+make fixtures          # regenerate fixtures/out/
+make test              # builds and tests Python, TypeScript, and Rust
+python3 -m unittest discover -s tests -v
+npm test --prefix packages/stream-utils
+cargo test --workspace
+```
+
+`make test` builds the Rust workspace first, then runs the Python unittest suite, TypeScript tests, and `cargo test --workspace`. Cross-language checks (`tests/test_cross.py` + `tests/make_cross_fixtures.py`) compare TypeScript and Rust against the Python reference outputs byte for byte. Fixes are verified by measuring output files (timeline tables, `stts` durations, round-trip bytes), not by reasoning about the input alone.
+
+## Repository layout
+
+```text
+inspect/            timeline and output diagnostics   (python/, rust/)
+repair/             timestamp repair and remux        (python/, rust/)
+encode/             PNG carrier packing               (python/, rust/)
+packages/
+  stream-utils/     @streamcraft/stream-utils (Node 22.6+, no runtime deps)
+crates/
+  stream-core/      pure Rust core (TS/PES/PCR, tsfix, PNG carrier)
+  stream-wasm/      WebAssembly wrapper (native build OK; wasm32 not yet verified)
+tests/              round-trip and cross-language tests
+fixtures/           synthetic stream generator (fixtures/out/ is never committed)
+notes/              debugging log and format notes
+.github/workflows/  CI
+```
 
 ## Roadmap
 
 Each item is ticked only once it runs and its tests pass.
 
 **Test data**
-- [ ] `fixtures/make_test_stream.sh`: synthetic MPEG-TS with known timestamp damage
+- [x] `fixtures/make_test_stream.sh`: synthetic MPEG-TS with known timestamp damage
 
 **Python (reference implementation)**
-- [ ] `inspect/python/diag_pts.py`: PTS/DTS/PCR timeline report for MPEG-TS
-- [ ] `inspect/python/diag_out.py`: per-frame duration report for output MP4
-- [ ] `repair/python/tsfix.py`: timestamp jump repair
-- [ ] `repair/python/fix_video.py`: repair plus remux to MP4
-- [ ] `encode/python/pack_png_ts.py`: pack and unpack the PNG carrier
-- [ ] `tests/test_roundtrip.py`: encode → decode gives byte-identical output
+- [x] `inspect/python/diag_pts.py`: PTS/DTS/PCR timeline report for MPEG-TS
+- [x] `inspect/python/diag_out.py`: per-frame duration report for output MP4
+- [x] `repair/python/tsfix.py`: timestamp jump repair
+- [x] `repair/python/fix_video.py`: repair plus remux to MP4
+- [x] `encode/python/pack_png_ts.py`: pack and unpack the PNG carrier
+- [x] `tests/test_roundtrip.py`: encode → decode gives byte-identical output
 
 **TypeScript**
-- [ ] `packages/stream-utils`: PNG carrier decoder and `tsfix` port
-- [ ] `tests/make_cross_fixtures.py`: shared fixtures so TypeScript output matches Python byte for byte
+- [x] `packages/stream-utils`: PNG carrier decoder and `tsfix` port
+- [x] `tests/make_cross_fixtures.py`: shared fixtures so TypeScript output matches Python byte for byte
 
 **Rust**
-- [ ] `crates/stream-core`: core parsing and repair
-- [ ] `crates/stream-wasm`: WebAssembly bindings
-- [ ] `inspect/rust`, `repair/rust`, `encode/rust`: CLI ports
+- [x] `crates/stream-core`: core parsing and repair
+- [ ] `crates/stream-wasm`: WebAssembly bindings (compiles natively; wasm32 build not yet verified)
+- [x] `inspect/rust`, `repair/rust`, `encode/rust`: CLI ports
 
 **Tooling**
-- [ ] `Makefile`: `make test` runs every suite
-- [ ] `.github/workflows/ci.yml`: CI for all three languages
-
-## Testing approach
-
-- Every tool is tested on synthetic data with known damage.
-- Round trip: encoding then decoding must return the original bytes exactly.
-- Cross-language: TypeScript and Rust output must match the Python output byte for byte.
-- Fixes are checked by measuring the output file, not by reasoning about the input.
+- [x] `Makefile`: `make test` runs every suite
+- [x] `.github/workflows/ci.yml`: CI for all three languages
 
 ## Contributing
 
