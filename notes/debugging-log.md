@@ -49,3 +49,17 @@ Fix: pass `mtime=0` so the gzip header is stable. Added `test_pack_is_byte_deter
 Packing two real segments (`jump_64s.ts` then `clean.ts`) and unpacking failed with `ValueError: bad carrier magic: b'SHJSIMTQ'`. Each segment chose its own auto width/height from its gzip payload size. ffmpeg then scaled later frames to the first frame's geometry when muxing the PNG sequence into MP4, corrupting the carrier pixels.
 
 Fix: compute one shared width/height from the largest segment payload (`shared_frame_dimensions`) and encode every frame at that size with zero padding. Mux with `-fps_mode passthrough` / `-vsync passthrough` so frames are not dropped, duplicated, or scaled. Added `test_mp4_different_size_segments_roundtrip` covering 2+ unequal synthetic segments through a full MP4 round trip.
+
+## typescript (packages/stream-utils)
+
+### JS bitwise shifts truncate 33-bit PTS/PCR
+
+**Symptom / risk:** MPEG-TS PTS and PCR base are 33-bit. In JavaScript, `<<` / `>>` go through ToInt32, so `1 << 33 === 2` and assembling a PTS with `<< 29` can lose the high bit or sign-corrupt the value.
+
+**Fix:** Use `PTS_MOD = 0x2_0000_0000` (not `1 << 33`) and build/split 33-bit fields with multiplication and `Math.floor` division. Also normalize with a positive `mod33` helper because JS `%` keeps the sign of the dividend.
+
+### Shared typical_step broke A/V cadence (matched Python fix)
+
+**Symptom:** Interleaved video (3600-tick) and audio (1920-tick) with one global `typicalStep` made a video jump restore a 1920-tick step instead of 3600.
+
+**Fix:** Keep one shared offset; store typical step and previous corrected timestamp per PID (same as `repair/python/tsfix.py`).
