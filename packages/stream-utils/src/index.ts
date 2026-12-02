@@ -7,6 +7,8 @@ const TS_PACKET_SIZE = 188;
 /** 2^33 — must NOT use `1 << 33` in JS (shifts are mod 32). */
 const PTS_MOD = 0x2_0000_0000;
 const JUMP_THRESHOLD = 45_000; // 0.5 s at 90 kHz
+/** Recent positive steps kept per PID; typical = median of this window. */
+const RECENT_STEPS = 8;
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAGIC = new TextEncoder().encode("TIKTIKPX");
@@ -394,28 +396,87 @@ function parsePesTimestamps(
   return { pts, dts, ptsOff, dtsOff, timeline };
 }
 
+/** Median = sorted(values)[floor(len/2)] (matches Python reference). */
+function median(values: number[]): number {
+  const ordered = [...values].sort((a, b) => a - b);
+  return ordered[Math.floor(ordered.length / 2)]!;
+}
+
 /**
- * Last normal step for pid; if missing, median of other PIDs' steps, else 0.
- * Median = sorted(values)[floor(len/2)] (matches Python reference).
+ * Median of pid's recent normal steps; else median of other PIDs' medians;
+ * else 0.
  */
-function typicalFor(pid: number, typicalStep: Map<number, number>): number {
-  const own = typicalStep.get(pid);
-  if (own !== undefined) return own;
-  if (typicalStep.size === 0) return 0;
-  const others = [...typicalStep.values()].sort((a, b) => a - b);
-  return others[Math.floor(others.length / 2)]!;
+function typicalFor(
+  pid: number,
+  recentSteps: Map<number, number[]>,
+): number {
+  const samples = recentSteps.get(pid);
+  if (samples !== undefined && samples.length > 0) {
+    return median(samples);
+  }
+  const others: number[] = [];
+  for (const v of recentSteps.values()) {
+    if (v.length > 0) others.push(median(v));
+  }
+  if (others.length === 0) return 0;
+  return median(others);
+}
+
+/** Signed step on the 33-bit timeline in (-2^32, 2^32]. */
+function signedDelta(prev: number, curr: number): number {
+  const raw = mod33(curr - prev);
+  if (raw > PTS_MOD / 2) return raw - PTS_MOD;
+  return raw;
+}
+
+/**
+ * Jump iff signed_step > typical + JUMP_THRESHOLD (forward splice) or
+ * signed_step < -JUMP_THRESHOLD (large backward). Before this PID has
+ * samples, compare against other PIDs' medians; on a cold start only a
+ * large backward step is a jump.
+ */
+function isJump(
+  stepSigned: number,
+  pid: number,
+  recentSteps: Map<number, number[]>,
+): boolean {
+  const samples = recentSteps.get(pid);
+  if (samples !== undefined && samples.length > 0) {
+    const typ = median(samples);
+    return stepSigned > typ + JUMP_THRESHOLD || stepSigned < -JUMP_THRESHOLD;
+  }
+  const others: number[] = [];
+  for (const v of recentSteps.values()) {
+    if (v.length > 0) others.push(median(v));
+  }
+  if (others.length > 0) {
+    const typ = median(others);
+    return stepSigned > typ + JUMP_THRESHOLD || stepSigned < -JUMP_THRESHOLD;
+  }
+  return stepSigned < -JUMP_THRESHOLD;
+}
+
+function pushRecent(recentSteps: Map<number, number[]>, pid: number, step: number): void {
+  let bucket = recentSteps.get(pid);
+  if (bucket === undefined) {
+    bucket = [];
+    recentSteps.set(pid, bucket);
+  }
+  bucket.push(step);
+  if (bucket.length > RECENT_STEPS) bucket.shift();
 }
 
 /**
  * Remove large timestamp jumps from an MPEG-TS byte string.
  *
  * Walks 188-byte packets. At each PES start, reads DTS (or PTS if no DTS).
- * Maintains one shared offset across PIDs. typical_step is tracked per PID
- * (last normal step <= 45000). On a jump on PID X, adds
- * (step - typical_for(X)) to the shared offset (own typical, else median of
- * others, else 0). Does not update typical_step on a jump. Subtracts the
- * offset from every PTS, DTS, and PCR base, modulo 2^33. PES is processed
- * before PCR in the same packet. PTS/DTS prefix nibbles are preserved.
+ * Maintains one shared offset across PIDs. Per PID, typical is the median of
+ * the last few positive normal steps. A step on PID X is a jump only if
+ * step > typical[X] + 45000 or step < -45000 (with fallback before samples
+ * exist); then (unsigned_step - typical) is added to the shared offset.
+ * Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
+ * PES is processed before PCR in the same packet. PTS/DTS prefix nibbles
+ * are preserved.
  */
 export function fixTimestamps(data: Uint8Array): Uint8Array {
   if (data.length < TS_PACKET_SIZE) {
@@ -426,8 +487,8 @@ export function fixTimestamps(data: Uint8Array): Uint8Array {
   const n = data.length - (data.length % TS_PACKET_SIZE);
 
   let offset = 0;
-  // Per-PID last normal step; offset itself stays shared across PIDs.
-  const typicalStep = new Map<number, number>();
+  // Per-PID recent positive normal steps; offset stays shared across PIDs.
+  const recentSteps = new Map<number, number[]>();
   // Last *corrected* timeline timestamp per PID.
   const prevOut = new Map<number, number>();
 
@@ -449,13 +510,14 @@ export function fixTimestamps(data: Uint8Array): Uint8Array {
           const prev = prevOut.get(pid);
           if (prev !== undefined) {
             const step = mod33(corrected - prev);
-            if (step > JUMP_THRESHOLD) {
-              const typ = typicalFor(pid, typicalStep);
+            const stepSigned = signedDelta(prev, corrected);
+            if (isJump(stepSigned, pid, recentSteps)) {
+              const typ = typicalFor(pid, recentSteps);
               offset = mod33(offset + step - typ);
               corrected = mod33(timeline - offset);
-              // Do not update typical_step on a jump.
-            } else {
-              typicalStep.set(pid, step);
+              // Do not update recent_steps on a jump.
+            } else if (stepSigned > 0) {
+              pushRecent(recentSteps, pid, stepSigned);
             }
           }
           prevOut.set(pid, corrected);

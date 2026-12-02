@@ -620,6 +620,45 @@ describe("fixTimestamps (tsfix)", () => {
     assert.equal((fixed[dtsOff2]! >> 4) & 0xf, 0x1);
   });
 
+  it("does not treat 0.5 s audio PES cadence as a jump", () => {
+    // AAC-like 0.5 s PES spacing (45000 ticks) must stay intact once that
+    // cadence is the PID's typical — jump iff step > typical + 45000.
+    const pid = 0x101;
+    const audioStep = JUMP_THRESHOLD; // 45000
+    const stamps = Array.from({ length: 8 }, (_, i) => 100_000 + i * audioStep);
+    // Real splice after cadence is established.
+    stamps[5] = stamps[5]! + JUMP_TICKS;
+    stamps[6] = stamps[6]! + JUMP_TICKS;
+    stamps[7] = stamps[7]! + JUMP_TICKS;
+
+    const packets = stamps.map((pts, i) =>
+      makePesPacket({ pid, continuity: i, pts, streamId: 0xc0 }),
+    );
+    const fixed = fixTimestamps(concat(packets));
+    const timelines = readTimeline(fixed).map((t) => t.ts);
+    assert.equal(timelines.length, 8);
+    for (let i = 1; i < 8; i++) {
+      const delta = mod33(timelines[i]! - timelines[i - 1]!);
+      assert.equal(delta, audioStep, `step[${i}]=${delta}`);
+    }
+  });
+
+  it("leaves a pure 0.5 s audio stream byte-identical", () => {
+    const pid = 0x101;
+    const audioStep = JUMP_THRESHOLD;
+    const packets = Array.from({ length: 6 }, (_, i) =>
+      makePesPacket({
+        pid,
+        continuity: i,
+        pts: 50_000 + i * audioStep,
+        streamId: 0xc0,
+      }),
+    );
+    const raw = concat(packets);
+    const fixed = fixTimestamps(raw);
+    assert.deepEqual(fixed, raw);
+  });
+
   it("ignores PCR when adaptation length < 7 even if PCR flag is set", () => {
     // adaptation_field_length = 1: only a flags byte (PCR_flag set), no PCR body.
     // Must not rewrite anything in this packet.
