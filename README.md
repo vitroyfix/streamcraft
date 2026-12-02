@@ -171,26 +171,30 @@ Writes deterministic synthetic `.ts` / `.png` inputs and Python reference output
 
 MPEG-TS timestamps are 33-bit values at 90 kHz. MP4 stores a duration for every sample; a sudden DTS jump of 0.6 s (or 64 s) becomes one frozen frame of that length after a remux.
 
-`tsfix` walks the file in 188-byte packets and, at each PES start, reads **DTS** (or **PTS** when there is no DTS). It keeps:
+`tsfix` walks the file in 188-byte packets and, at each PES start, reads **DTS** (or **PTS** when there is no DTS). It keeps one **shared offset** across all PIDs, plus a per-PID previous corrected timestamp and a per-PID window of the last **8** positive normal steps. That PID’s **typical step** is the **median** of its window (or the median of other PIDs’ medians if it has no samples yet; or 0 on a full cold start).
 
-- one **shared offset** across all PIDs
-- a **per-PID** previous corrected timestamp and **per-PID typical step** (last normal delta)
+A signed step on PID X is a jump only if it is **greater than `typical[X] + 45000`** (0.5 s above that PID’s own cadence) or **less than `-45000`** (large backward). On a cold start—no samples on any PID—only a large backward step counts as a jump; the first forward step establishes typical. When a jump is detected, `(unsigned_step − typical)` is added to the shared offset. The offset is then subtracted from every **PTS**, **DTS**, and **PCR base**, wrapping modulo **2³³**. PES timestamps in a packet are rewritten before PCR so both see the updated offset; packet count is unchanged and PTS/DTS prefix nibbles are preserved.
 
-When the step on PID X exceeds **45000 ticks** (0.5 s), it adds `(step - typical_step[X])` to the shared offset (falling back to another PID’s typical step, or 0, if X has none yet). It then subtracts that offset from every **PTS**, **DTS**, and **PCR base**, wrapping modulo **2³³**. Packet count is unchanged; PTS/DTS prefix nibbles are preserved.
+A fixed absolute 45000-tick threshold is wrong for real HLS audio: streams such as Apple’s public bipbop test carry about 0.5 s of AAC per PES, so normal audio steps sit near 45000 ticks and would be misread as jumps. That would shift audio against video even on undamaged segments; comparing against each PID’s own typical (plus 45000) keeps those cadences intact while still catching true splices.
 
 ### Worked example
 
-At 25 fps the normal video step is 3600 ticks. Suppose the last good PTS on the video PID is `135290`, and the next PES jumps to `187200`:
+At 25 fps the normal video step is 3600 ticks (median of the last 8 normal steps). Suppose the last good PTS on the video PID is `135290`, and the next PES jumps to `187200`:
 
 | Quantity | Value |
 |----------|------:|
-| Raw step | `187200 − 135290 = 51910` (> 45000 → jump) |
+| Raw step | `187200 − 135290 = 51910` |
 | Typical step | `3600` |
+| Jump test | `51910 > 3600 + 45000` (= 48600) → jump |
 | Offset increase | `51910 − 3600 = 48310` |
 | Corrected PTS | `(187200 − 48310) mod 2³³ = 138890` |
 | Restored step | `138890 − 135290 = 3600` |
 
 Audio on another PID sees the same shared offset at the splice, so A/V stay aligned without borrowing the wrong cadence for the restored delta.
+
+### Tested on real streams
+
+Checked against raw segments from Apple’s public bipbop HLS stream: undamaged segments are left byte-identical; a joined clip with a ~379 s gap is repaired to a continuous 40 s timeline with the end audio–video offset unchanged (−0.135 s). Python, TypeScript, and Rust outputs are byte-identical.
 
 ## Important: ffmpeg 8 and large jumps
 
