@@ -36,6 +36,12 @@ That does **not** produce a forward jump of `JUMP` seconds:
 1. **~0.6 s jump** (`jump_0p6s.ts`): plain remux keeps a long packet (~51910 ticks); after `fix_video` every video packet duration is exactly **3600** ticks (25 fps).
 2. **64 s jump** (`jump_64s.ts`): remux **with `-copyts`** shows the freeze (~5757910 ticks); `fix_video` (README remux, unchanged) yields all **3600**-tick packets.
 
+### Absolute 45000-tick jump threshold wrecked real AAC PES
+
+**Symptom:** On Apple bipbop HLS `seg0.ts` (undamaged), audio PES steps are ~17k–67k ticks (~0.2–0.75 s of AAC per PES). The old rule `step > 45000` treated normal audio as jumps and pulled the last audio PTS from **19.84 s → 13.90 s** (~6 s early vs video).
+
+**Fix:** Per-PID relative rule — `typical[pid]` is the **median of the last 8 positive normal steps**. Jump iff **`signed_step > typical + 45000`** (forward splice) or **`signed_step < -45000`** (large backward). One-sided forward tolerance keeps AAC PES cadence (~17k–67k, including drops from ~67k→17k) from looking like jumps; requiring a large backward avoids treating small cross-PID splice residuals as a second offset update. Before this PID has samples, use other PIDs' median typicals; on a cold start only a large backward step is a jump. Shared offset / mod 2³³ / prefix / PES-before-PCR unchanged.
+
 ## encode (pack_png_ts)
 
 ### gzip header mtime made pack output non-deterministic

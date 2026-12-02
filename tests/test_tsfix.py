@@ -304,6 +304,48 @@ class TestTsfix(unittest.TestCase):
         self.assertEqual(tsfix._pts_prefix(fixed, pts_off), orig_pts_prefix)
         self.assertEqual(tsfix._pts_prefix(fixed, dts_off), orig_dts_prefix)
 
+    def test_half_second_audio_pes_not_treated_as_jumps(self):
+        """AAC-like ~0.5 s PES cadence (45k–67k ticks) must not shift audio."""
+        apid, vpid = 0x102, 0x101
+        # Varying half-second-ish audio steps, all within typical+45000.
+        audio_steps = [16_718, 50_155, 54_335, 66_874, 45_975, 50_155, 37_617]
+        vstep = 3000
+        packets = []
+        v_ts = 900_000
+        a_ts = 891_380
+        packets.append(make_pes_packet(vpid, 0, pts=v_ts, stream_id=0xE0))
+        packets.append(make_pes_packet(apid, 0, pts=a_ts, stream_id=0xC0))
+        cc_v, cc_a = 1, 1
+        for i, a_step in enumerate(audio_steps):
+            v_ts += vstep
+            a_ts += a_step
+            packets.append(make_pes_packet(vpid, cc_v, pts=v_ts, stream_id=0xE0))
+            packets.append(make_pes_packet(apid, cc_a, pts=a_ts, stream_id=0xC0))
+            cc_v = (cc_v + 1) & 0x0F
+            cc_a = (cc_a + 1) & 0x0F
+        raw = b"".join(packets)
+        fixed = tsfix.fix_timestamps(raw)
+        self.assertEqual(fixed, raw)
+        audio = [ts for pid, ts in read_timeline(fixed) if pid == apid]
+        for i in range(1, len(audio)):
+            delta = (audio[i] - audio[i - 1]) % PTS_MOD
+            self.assertEqual(delta, audio_steps[i - 1])
+
+    def test_jump_relative_to_typical_still_removed(self):
+        """A splice ~typical+45000+ must still update the shared offset."""
+        pid = 0x100
+        step = 3600
+        # 0.6 s excess over typical → above typical+45000
+        jump = step + tsfix.JUMP_THRESHOLD + 9_000
+        stamps = [10_000 + i * step for i in range(4)]
+        stamps[3] = stamps[2] + jump
+        packets = [make_pes_packet(pid, i, pts=stamps[i]) for i in range(4)]
+        fixed = tsfix.fix_timestamps(b"".join(packets))
+        timelines = [ts for _pid, ts in read_timeline(fixed)]
+        for i in range(1, len(timelines)):
+            delta = (timelines[i] - timelines[i - 1]) % PTS_MOD
+            self.assertEqual(delta, step)
+
     def test_short_adaptation_with_pcr_flag_unchanged(self):
         """PCR flag set but adapt_len < 7 must not be treated as PCR."""
         pid = 0x100

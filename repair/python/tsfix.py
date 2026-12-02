@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Optional
+from collections import deque
+from typing import Deque, Dict, Optional
 
 TS_PACKET_SIZE = 188
 PTS_MOD = 1 << 33
 JUMP_THRESHOLD = 45000  # 0.5 s at 90 kHz
+# Recent positive steps kept per PID; typical = median of this window.
+_RECENT_STEPS = 8
 
 # Stream IDs whose PES header has no PTS/DTS fields (ISO 13818-1).
 _NO_PTS_DTS_STREAM_IDS = frozenset(
@@ -46,16 +49,49 @@ def _pts_prefix(buf: bytearray, off: int) -> int:
     return (buf[off] >> 4) & 0x0F
 
 
-def _typical_for(pid: int, typical_step: dict[int, int]) -> int:
-    """Last normal step for pid; fall back to another PID's step or 0."""
-    if pid in typical_step:
-        return typical_step[pid]
-    if not typical_step:
+def _median(values: list[int]) -> int:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _typical_for(pid: int, recent_steps: Dict[int, Deque[int]]) -> int:
+    """Median of pid's recent normal steps; else median of other PIDs'; else 0."""
+    samples = recent_steps.get(pid)
+    if samples:
+        return _median(list(samples))
+    others = [_median(list(v)) for v in recent_steps.values() if v]
+    if not others:
         return 0
-    # No rate ratio is known yet, so borrow another PID's typical unchanged
-    # (median if several). Prefer establishing a real per-PID sample first.
-    others = sorted(typical_step.values())
-    return others[len(others) // 2]
+    return _median(others)
+
+
+def _signed_delta(prev: int, curr: int) -> int:
+    """Signed step on the 33-bit timeline in (-2^32, 2^32]."""
+    raw = (curr - prev) % PTS_MOD
+    if raw > (PTS_MOD >> 1):
+        return raw - PTS_MOD
+    return raw
+
+
+def _is_jump(
+    step_signed: int, pid: int, recent_steps: Dict[int, Deque[int]]
+) -> bool:
+    """
+    Jump iff signed_step > typical + JUMP_THRESHOLD (forward splice) or
+    signed_step < -JUMP_THRESHOLD (large backward). typical is the median of
+    that PID's recent positive steps. Before this PID has samples, compare
+    against other PIDs' medians; on a cold start only a large backward step
+    is a jump (the first forward step establishes typical).
+    """
+    samples = recent_steps.get(pid)
+    if samples:
+        typ = _median(list(samples))
+        return step_signed > typ + JUMP_THRESHOLD or step_signed < -JUMP_THRESHOLD
+    others = [_median(list(v)) for v in recent_steps.values() if v]
+    if others:
+        typ = _median(others)
+        return step_signed > typ + JUMP_THRESHOLD or step_signed < -JUMP_THRESHOLD
+    return step_signed < -JUMP_THRESHOLD
 
 
 def _read_pcr_base(buf: bytearray, off: int) -> int:
@@ -160,12 +196,13 @@ def fix_timestamps(data: bytes) -> bytes:
     Remove large timestamp jumps from an MPEG-TS byte string.
 
     Walks 188-byte packets. At each PES start, reads DTS (or PTS if no DTS).
-    Maintains one shared offset across PIDs. typical_step is tracked per PID
-    (last normal step). When the step on PID X exceeds 45000 ticks, adds
-    (step - typical_step[X]) to the shared offset (falling back to another
-    PID's typical or 0 if X has none yet). Subtracts the offset from every
-    PTS, DTS, and PCR base, modulo 2^33. Rewrites bytes in place; packet
-    count is unchanged. PTS/DTS prefix nibbles are preserved.
+    Maintains one shared offset across PIDs. Per PID, typical is the median of
+    the last few positive normal steps. A step on PID X is a jump only if
+    step > typical[X] + 45000 or step < -45000 (with fallback before samples
+    exist); then (unsigned_step - typical) is added to the shared offset.
+    Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
+    Rewrites bytes in place; packet count is unchanged. PTS/DTS prefix
+    nibbles are preserved.
     """
     if len(data) < TS_PACKET_SIZE:
         return data
@@ -174,8 +211,8 @@ def fix_timestamps(data: bytes) -> bytes:
     n = len(buf) - (len(buf) % TS_PACKET_SIZE)
 
     offset = 0
-    # Per-PID last normal step; offset itself stays shared across PIDs.
-    typical_step: dict[int, int] = {}
+    # Per-PID recent positive normal steps; offset stays shared across PIDs.
+    recent_steps: Dict[int, Deque[int]] = {}
     # Last *corrected* timeline timestamp per PID (avoids double-counting a
     # splice that appears on every PID once the shared offset is updated).
     prev_out: dict[int, int] = {}
@@ -199,12 +236,17 @@ def fix_timestamps(data: bytes) -> bytes:
                     corrected = (timeline - offset) % PTS_MOD
                     if pid in prev_out:
                         step = (corrected - prev_out[pid]) % PTS_MOD
-                        if step > JUMP_THRESHOLD:
-                            typ = _typical_for(pid, typical_step)
+                        step_signed = _signed_delta(prev_out[pid], corrected)
+                        if _is_jump(step_signed, pid, recent_steps):
+                            typ = _typical_for(pid, recent_steps)
                             offset = (offset + step - typ) % PTS_MOD
                             corrected = (timeline - offset) % PTS_MOD
-                        else:
-                            typical_step[pid] = step
+                        elif step_signed > 0:
+                            bucket = recent_steps.get(pid)
+                            if bucket is None:
+                                bucket = deque(maxlen=_RECENT_STEPS)
+                                recent_steps[pid] = bucket
+                            bucket.append(step_signed)
                     prev_out[pid] = corrected
 
                     if pts is not None and pts_off is not None:
