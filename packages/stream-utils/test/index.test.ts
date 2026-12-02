@@ -620,6 +620,23 @@ describe("fixTimestamps (tsfix)", () => {
     assert.equal((fixed[dtsOff2]! >> 4) & 0xf, 0x1);
   });
 
+  it("ignores PCR when adaptation length < 7 even if PCR flag is set", () => {
+    // adaptation_field_length = 1: only a flags byte (PCR_flag set), no PCR body.
+    // Must not rewrite anything in this packet.
+    const packet = new Uint8Array(TS_PACKET_SIZE);
+    packet[0] = 0x47;
+    packet[1] = 0x01; // no PUSI, PID 0x100 high
+    packet[2] = 0x00;
+    packet[3] = 0x20; // adaptation only, cc=0
+    packet[4] = 1; // length 1 → flags only (< 7)
+    packet[5] = 0x10; // PCR_flag set, but no room for PCR
+    // Fill rest with a recognizable pattern.
+    for (let i = 6; i < TS_PACKET_SIZE; i++) packet[i] = 0xa5;
+
+    const fixed = fixTimestamps(packet);
+    assert.deepEqual(fixed, packet);
+  });
+
   it("preserves packet count", () => {
     const packets = Array.from({ length: 4 }, (_, i) =>
       makePesPacket({
