@@ -98,7 +98,8 @@ def _pcr_offset(buf: bytearray, base: int) -> Optional[int]:
     if afc != 2 and afc != 3:
         return None
     adapt_len = buf[base + 4]
-    if adapt_len == 0:
+    # flags byte + 6-byte PCR must fit inside the adaptation field
+    if adapt_len < 7:
         return None
     flags = buf[base + 5]
     if not (flags & 0x10):

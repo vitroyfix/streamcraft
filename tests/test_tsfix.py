@@ -304,6 +304,24 @@ class TestTsfix(unittest.TestCase):
         self.assertEqual(tsfix._pts_prefix(fixed, pts_off), orig_pts_prefix)
         self.assertEqual(tsfix._pts_prefix(fixed, dts_off), orig_dts_prefix)
 
+    def test_short_adaptation_with_pcr_flag_unchanged(self):
+        """PCR flag set but adapt_len < 7 must not be treated as PCR."""
+        pid = 0x100
+        packet = bytearray(TS_PACKET_SIZE)
+        packet[0] = 0x47
+        packet[1] = (0 << 6) | ((pid >> 8) & 0x1F)  # no PUSI
+        packet[2] = pid & 0xFF
+        packet[3] = 0x20  # adaptation only
+        packet[4] = 3  # too short for flags+PCR
+        packet[5] = 0x10  # PCR_flag set spuriously
+        packet[6:9] = b"\xaa\xbb\xcc"
+        for i in range(9, TS_PACKET_SIZE):
+            packet[i] = 0xFF
+        raw = bytes(packet)
+        self.assertIsNone(tsfix._pcr_offset(bytearray(raw), 0))
+        fixed = tsfix.fix_timestamps(raw)
+        self.assertEqual(fixed, raw)
+
     def test_packet_count_unchanged(self):
         packets = [
             make_pes_packet(0x100, i, pts=1000 + i * 3600 + (JUMP_TICKS if i >= 2 else 0))
