@@ -26,6 +26,16 @@ That does **not** produce a forward jump of `JUMP` seconds:
 
 **Fix:** Keep **one shared offset** (as the README requires) but store **per-PID** previous corrected timestamps and per-PID typical steps (`typical_step[pid]`). On a jump on PID X, add `(step - typical_step[X])`; if X has no sample yet, fall back to another PID's typical (median) or 0. Detecting the jump in the already-corrected domain also prevents a second PID at the same splice from adding the excess twice. Preserve the original 4-bit PTS/DTS prefix nibble on rewrite.
 
+### Sparse subtitle PID (0xBD) was treated as a stream of splices
+
+**Symptom:** A healthy stream (25 fps video on 0xE0 plus subtitle cues on 0xBD at 0, 2, 4, …, 16 and 26 s) came out of `tsfix` changed. The cues were pulled to one frame after each other (0.0, 0.04, 0.08, … s) and `repair-rust` reported `jumps=18` on a stream with no damage. Python, TypeScript and Rust outputs were byte-identical, so the cross-language tests could not catch it.
+
+**Cause:** Every PES carrying a PTS/DTS took part in jump detection. The subtitle PID never collected its own normal steps (each 2 s gap counted as a jump, and jumps are not recorded as normal steps), so it was always judged against the video's 3600-tick typical step. Each gap moved the shared offset; the next video frame then looked like a backward jump and moved it back.
+
+**Measured:** new fixtures `ts_sparse_healthy` and `ts_sparse_jump` (0.6 s splice at 1.5 s on all PIDs) in `tests/make_cross_fixtures.py`. Before the fix, `TestSparseTrack` failed in all three languages (healthy output != input; cue 1 shifted 230400 ticks instead of 54000).
+
+**Fix:** Only video (0xE0-0xEF) and audio (0xC0-0xDF) PES detect jumps and update typical steps. Every timestamped PES and every PCR still has the shared offset subtracted. SHA-256 of `tsfix` output for `clean.ts`, `jump_0p6s.ts`, `jump_64s.ts` and both cross jump inputs is unchanged in all three languages, and the sparse fixtures now pass (healthy unchanged; cues keep their spacing and shift with the video).
+
 ### ffmpeg 8 silently heals jumps ≳10 s on plain remux
 
 **Symptom:** A 64 s TS jump remuxed with the README command (no `-copyts`) produced no long MP4 frame, so `fix_video` looked like a no-op success.

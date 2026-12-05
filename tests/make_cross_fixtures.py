@@ -145,6 +145,55 @@ def build_jump_stream(
     return b"".join(packets)
 
 
+CLOCK_HZ = 90_000
+SPARSE_FPS = 25
+SPARSE_VIDEO_PID = 0x100
+SPARSE_SUB_PID = 0x200
+SPARSE_VIDEO_STREAM_ID = 0xE0
+SPARSE_SUB_STREAM_ID = 0xBD  # private_stream_1 (subtitles / metadata)
+SPARSE_CUE_SECONDS = (0, 2, 4, 6, 8, 10, 12, 14, 16, 26)
+SPARSE_DURATION_S = 27
+SPARSE_SPLICE_S = 1.5
+SPARSE_BASE_TS = 90_000
+SPARSE_DTS_LEAD = 3000  # DTS (and PCR) run this far ahead of PTS
+
+
+def build_sparse_track_stream(jump_ticks: int = 0) -> bytes:
+    """Healthy 25 fps video (0xE0) plus a sparse subtitle PID (0xBD).
+
+    Subtitle cues sit at SPARSE_CUE_SECONDS. Every video packet carries a PCR.
+    With ``jump_ticks`` > 0, every timestamp at or after SPARSE_SPLICE_S on
+    every PID is pushed forward by ``jump_ticks`` (one real splice).
+    """
+    step = CLOCK_HZ // SPARSE_FPS
+    cue_frames = {sec * SPARSE_FPS for sec in SPARSE_CUE_SECONDS}
+    splice_frame = round(SPARSE_SPLICE_S * SPARSE_FPS)
+    packets: list[bytes] = []
+    sub_cc = 0
+    for frame in range(SPARSE_DURATION_S * SPARSE_FPS):
+        ts = SPARSE_BASE_TS + frame * step
+        if frame >= splice_frame:
+            ts += jump_ticks
+        packets.append(
+            make_pes_packet(
+                SPARSE_VIDEO_PID,
+                frame,
+                pts=ts,
+                dts=ts - SPARSE_DTS_LEAD,
+                pcr_base=ts - SPARSE_DTS_LEAD,
+                stream_id=SPARSE_VIDEO_STREAM_ID,
+            )
+        )
+        if frame in cue_frames:
+            packets.append(
+                make_pes_packet(
+                    SPARSE_SUB_PID, sub_cc, pts=ts, stream_id=SPARSE_SUB_STREAM_ID
+                )
+            )
+            sub_cc += 1
+    return b"".join(packets)
+
+
 def build_carrier_segment(n_packets: int = 8, seed: int = 42) -> bytes:
     """Deterministic fake TS payload (sync + patterned body) for PNG packing."""
     out = bytearray()
@@ -175,6 +224,8 @@ def write_cross_fixtures(out_dir: Path) -> dict:
     jump_0p6 = build_jump_stream(JUMP_0P6S)
     fixed_64 = tsfix.fix_timestamps(jump_64)
     fixed_0p6 = tsfix.fix_timestamps(jump_0p6)
+    sparse_healthy = build_sparse_track_stream()
+    sparse_jump = build_sparse_track_stream(JUMP_0P6S)
 
     segment = build_carrier_segment()
     png0 = pack.segment_to_png(segment, filter_type=0)
@@ -185,6 +236,10 @@ def write_cross_fixtures(out_dir: Path) -> dict:
         "ts_jump_64s.python.ts": fixed_64,
         "ts_jump_0p6s.in.ts": jump_0p6,
         "ts_jump_0p6s.python.ts": fixed_0p6,
+        "ts_sparse_healthy.in.ts": sparse_healthy,
+        "ts_sparse_healthy.python.ts": tsfix.fix_timestamps(sparse_healthy),
+        "ts_sparse_jump.in.ts": sparse_jump,
+        "ts_sparse_jump.python.ts": tsfix.fix_timestamps(sparse_jump),
         "carrier_segment.ts": segment,
         "carrier_filter0.png": png0,
         "carrier_filter4.png": png4,
@@ -196,11 +251,17 @@ def write_cross_fixtures(out_dir: Path) -> dict:
         "damage": {
             "ts_jump_64s.in.ts": f"one forward DTS/PTS jump of {JUMP_64S} ticks (~64 s)",
             "ts_jump_0p6s.in.ts": f"one forward DTS/PTS jump of {JUMP_0P6S} ticks (0.6 s)",
+            "ts_sparse_healthy.in.ts": "none: 25 fps video (0xE0) + sparse subtitle cues (0xBD)",
+            "ts_sparse_jump.in.ts": (
+                f"one forward jump of {JUMP_0P6S} ticks at {SPARSE_SPLICE_S} s on all PIDs"
+            ),
             "carrier_*.png": "PNG carrier frames embedding carrier_segment.ts",
         },
         "python_reference": {
             "ts_jump_64s.python.ts": "fix_timestamps(ts_jump_64s.in.ts)",
             "ts_jump_0p6s.python.ts": "fix_timestamps(ts_jump_0p6s.in.ts)",
+            "ts_sparse_healthy.python.ts": "fix_timestamps(ts_sparse_healthy.in.ts)",
+            "ts_sparse_jump.python.ts": "fix_timestamps(ts_sparse_jump.in.ts)",
             "carrier_filter0.png": "segment_to_png(carrier_segment.ts, filter_type=0)",
             "carrier_filter4.png": "segment_to_png(carrier_segment.ts, filter_type=4)",
         },

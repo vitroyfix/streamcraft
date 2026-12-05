@@ -3,7 +3,9 @@
 //! Per PID, `typical` is the median of the last few positive normal steps.
 //! A step on PID X is a jump only if `signed_step > typical[X] + 45000` or
 //! `signed_step < -45000` (with cold-start / other-PID fallback). Then
-//! `(unsigned_step - typical)` is added to the shared offset. PES is rewritten
+//! `(unsigned_step - typical)` is added to the shared offset. Only video
+//! (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection; every
+//! timestamped PES and every PCR still gets the offset. PES is rewritten
 //! before PCR in the same packet; PTS/DTS prefix nibbles are preserved.
 
 use std::collections::{HashMap, VecDeque};
@@ -18,6 +20,15 @@ use crate::ts::{
 pub const JUMP_THRESHOLD: u64 = 45_000;
 /// Recent positive steps kept per PID; typical = median of this window.
 pub const RECENT_STEPS: usize = 8;
+/// Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
+/// Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+pub const VIDEO_STREAM_IDS: core::ops::RangeInclusive<u8> = 0xe0..=0xef;
+pub const AUDIO_STREAM_IDS: core::ops::RangeInclusive<u8> = 0xc0..=0xdf;
+
+/// True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs.
+fn detects_jumps(stream_id: u8) -> bool {
+    VIDEO_STREAM_IDS.contains(&stream_id) || AUDIO_STREAM_IDS.contains(&stream_id)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsFixStats {
@@ -165,25 +176,28 @@ pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
                         let (pts, dts, pts_off, dts_off, timeline) = parsed;
                         pes_timestamps += 1;
 
-                        let mut corrected = wrap33(timeline.wrapping_sub(offset));
-                        if let Some(&prev) = prev_out.get(&packet_pid) {
-                            let step = wrap33(corrected.wrapping_sub(prev));
-                            let step_signed = signed_delta(prev, corrected);
-                            if is_jump(step_signed, packet_pid, &recent_steps) {
-                                let typ = typical_for(packet_pid, &recent_steps);
-                                // Match Python: (offset + step - typ) % 2^33
-                                offset = {
-                                    let v = (offset as i128) + (step as i128) - (typ as i128);
-                                    let m = PTS_DTS_MOD as i128;
-                                    (((v % m) + m) % m) as u64
-                                };
-                                corrected = wrap33(timeline.wrapping_sub(offset));
-                                jumps += 1;
-                            } else if step_signed > 0 {
-                                push_recent(&mut recent_steps, packet_pid, step_signed);
+                        if detects_jumps(data[payload_off + 3]) {
+                            let mut corrected = wrap33(timeline.wrapping_sub(offset));
+                            if let Some(&prev) = prev_out.get(&packet_pid) {
+                                let step = wrap33(corrected.wrapping_sub(prev));
+                                let step_signed = signed_delta(prev, corrected);
+                                if is_jump(step_signed, packet_pid, &recent_steps) {
+                                    let typ = typical_for(packet_pid, &recent_steps);
+                                    // Match Python: (offset + step - typ) % 2^33
+                                    offset = {
+                                        let v =
+                                            (offset as i128) + (step as i128) - (typ as i128);
+                                        let m = PTS_DTS_MOD as i128;
+                                        (((v % m) + m) % m) as u64
+                                    };
+                                    corrected = wrap33(timeline.wrapping_sub(offset));
+                                    jumps += 1;
+                                } else if step_signed > 0 {
+                                    push_recent(&mut recent_steps, packet_pid, step_signed);
+                                }
                             }
+                            prev_out.insert(packet_pid, corrected);
                         }
-                        prev_out.insert(packet_pid, corrected);
 
                         if let (Some(pts_v), Some(off)) = (pts, pts_off) {
                             let prefix = (data[off] >> 4) & 0x0f;

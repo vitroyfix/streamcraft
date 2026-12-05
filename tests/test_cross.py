@@ -19,6 +19,7 @@ from make_cross_fixtures import write_cross_fixtures  # noqa: E402
 STREAM_UTILS = ROOT / "packages" / "stream-utils" / "src" / "index.ts"
 REPAIR_RUST = ROOT / "target" / "debug" / "repair-rust"
 ENCODE_RUST = ROOT / "target" / "debug" / "encode-rust"
+PTS_MOD = 1 << 33
 
 
 def _node_available() -> bool:
@@ -199,6 +200,97 @@ class TestCrossLanguage(unittest.TestCase):
                     want,
                     f"Rust encode-rust unpack diverged for {name}",
                 )
+
+
+SPARSE_STEMS = ("ts_sparse_healthy", "ts_sparse_jump")
+
+
+def _pes_timelines(data: bytes) -> dict[int, list[int]]:
+    """Map PID -> list of PES timeline timestamps (DTS, else PTS) in stream order."""
+    tsfix = sys.modules["tsfix"]
+    buf = bytearray(data)
+    out: dict[int, list[int]] = {}
+    for base in range(0, len(buf) - len(buf) % 188, 188):
+        if buf[base] != 0x47 or not (buf[base + 1] >> 6) & 0x01:
+            continue
+        payload = tsfix._payload_offset(buf, base)
+        if payload is None or payload >= base + 188:
+            continue
+        parsed = tsfix._parse_pes_timestamps(buf, payload, base + 188)
+        if parsed is None:
+            continue
+        pid = ((buf[base + 1] & 0x1F) << 8) | buf[base + 2]
+        out.setdefault(pid, []).append(parsed[4])
+    return out
+
+
+class TestSparseTrack(unittest.TestCase):
+    """A sparse subtitle PID (0xBD) must not drive jump detection."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="streamstitch_sparse_")
+        cls.fx = Path(cls._tmpdir.name)
+        write_cross_fixtures(cls.fx)
+        cls.runner = _write_ts_runner(cls.fx) if _node_available() else None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
+
+    def _outputs(self, stem: str) -> dict[str, bytes]:
+        """tsfix output for ``stem`` from every available implementation."""
+        outs = {"python": (self.fx / f"{stem}.python.ts").read_bytes()}
+        src = self.fx / f"{stem}.in.ts"
+        if self.runner is not None:
+            dst = self.fx / f"{stem}.typescript.ts"
+            _run_node_ts(self.runner, "fix", src, dst)
+            outs["typescript"] = dst.read_bytes()
+        if REPAIR_RUST.is_file():
+            dst = self.fx / f"{stem}.rust.ts"
+            proc = subprocess.run(
+                [str(REPAIR_RUST), str(src), str(dst)], capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, f"repair-rust failed:\n{proc.stderr}")
+            outs["rust"] = dst.read_bytes()
+        return outs
+
+    def test_healthy_stream_unchanged(self) -> None:
+        src = (self.fx / "ts_sparse_healthy.in.ts").read_bytes()
+        for lang, out in self._outputs("ts_sparse_healthy").items():
+            with self.subTest(lang=lang):
+                self.assertEqual(out, src, f"{lang} changed a healthy stream")
+
+    def test_jump_closed_and_cues_keep_spacing(self) -> None:
+        from make_cross_fixtures import (
+            JUMP_0P6S,
+            SPARSE_SUB_PID,
+            SPARSE_VIDEO_PID,
+        )
+
+        src = _pes_timelines((self.fx / "ts_sparse_jump.in.ts").read_bytes())
+        for lang, out in self._outputs("ts_sparse_jump").items():
+            with self.subTest(lang=lang):
+                got = _pes_timelines(out)
+                video = got[SPARSE_VIDEO_PID]
+                steps = {(b - a) % PTS_MOD for a, b in zip(video, video[1:])}
+                self.assertEqual(steps, {3600}, f"{lang}: video gap not closed")
+
+                cues_in = src[SPARSE_SUB_PID]
+                cues_out = got[SPARSE_SUB_PID]
+                self.assertEqual(cues_out[0], cues_in[0], f"{lang}: pre-splice cue moved")
+                for k in range(1, len(cues_in)):
+                    shift = (cues_in[k] - cues_out[k]) % PTS_MOD
+                    self.assertEqual(
+                        shift, JUMP_0P6S, f"{lang}: cue {k} not shifted like the video"
+                    )
+
+    def test_languages_byte_identical(self) -> None:
+        for stem in SPARSE_STEMS:
+            outs = self._outputs(stem)
+            for lang, out in outs.items():
+                with self.subTest(stem=stem, lang=lang):
+                    self.assertEqual(out, outs["python"], f"{lang} diverged from Python")
 
 
 if __name__ == "__main__":

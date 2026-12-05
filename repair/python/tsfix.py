@@ -18,6 +18,18 @@ _RECENT_STEPS = 8
 _NO_PTS_DTS_STREAM_IDS = frozenset(
     {0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF}
 )
+# Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
+# Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+_VIDEO_STREAM_ID_MIN, _VIDEO_STREAM_ID_MAX = 0xE0, 0xEF
+_AUDIO_STREAM_ID_MIN, _AUDIO_STREAM_ID_MAX = 0xC0, 0xDF
+
+
+def _detects_jumps(stream_id: int) -> bool:
+    """True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs."""
+    return (
+        _VIDEO_STREAM_ID_MIN <= stream_id <= _VIDEO_STREAM_ID_MAX
+        or _AUDIO_STREAM_ID_MIN <= stream_id <= _AUDIO_STREAM_ID_MAX
+    )
 
 
 def _read_pts(buf: bytearray, off: int) -> int:
@@ -200,6 +212,7 @@ def fix_timestamps(data: bytes) -> bytes:
     the last few positive normal steps. A step on PID X is a jump only if
     step > typical[X] + 45000 or step < -45000 (with fallback before samples
     exist); then (unsigned_step - typical) is added to the shared offset.
+    Only video (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection.
     Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
     Rewrites bytes in place; packet count is unchanged. PTS/DTS prefix
     nibbles are preserved.
@@ -234,20 +247,21 @@ def fix_timestamps(data: bytes) -> bytes:
                 if parsed is not None:
                     pts, dts, pts_off, dts_off, timeline = parsed
                     corrected = (timeline - offset) % PTS_MOD
-                    if pid in prev_out:
-                        step = (corrected - prev_out[pid]) % PTS_MOD
-                        step_signed = _signed_delta(prev_out[pid], corrected)
-                        if _is_jump(step_signed, pid, recent_steps):
-                            typ = _typical_for(pid, recent_steps)
-                            offset = (offset + step - typ) % PTS_MOD
-                            corrected = (timeline - offset) % PTS_MOD
-                        elif step_signed > 0:
-                            bucket = recent_steps.get(pid)
-                            if bucket is None:
-                                bucket = deque(maxlen=_RECENT_STEPS)
-                                recent_steps[pid] = bucket
-                            bucket.append(step_signed)
-                    prev_out[pid] = corrected
+                    if _detects_jumps(buf[payload + 3]):
+                        if pid in prev_out:
+                            step = (corrected - prev_out[pid]) % PTS_MOD
+                            step_signed = _signed_delta(prev_out[pid], corrected)
+                            if _is_jump(step_signed, pid, recent_steps):
+                                typ = _typical_for(pid, recent_steps)
+                                offset = (offset + step - typ) % PTS_MOD
+                                corrected = (timeline - offset) % PTS_MOD
+                            elif step_signed > 0:
+                                bucket = recent_steps.get(pid)
+                                if bucket is None:
+                                    bucket = deque(maxlen=_RECENT_STEPS)
+                                    recent_steps[pid] = bucket
+                                bucket.append(step_signed)
+                        prev_out[pid] = corrected
 
                     if pts is not None and pts_off is not None:
                         pts_prefix = _pts_prefix(buf, pts_off)

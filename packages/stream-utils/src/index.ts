@@ -19,6 +19,22 @@ const BPP = 3; // 8-bit RGB
 const NO_PTS_DTS_STREAM_IDS = new Set([
   0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xf2, 0xf8, 0xff,
 ]);
+/**
+ * Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
+ * Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+ */
+const VIDEO_STREAM_ID_MIN = 0xe0;
+const VIDEO_STREAM_ID_MAX = 0xef;
+const AUDIO_STREAM_ID_MIN = 0xc0;
+const AUDIO_STREAM_ID_MAX = 0xdf;
+
+/** True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs. */
+function detectsJumps(streamId: number): boolean {
+  return (
+    (streamId >= VIDEO_STREAM_ID_MIN && streamId <= VIDEO_STREAM_ID_MAX) ||
+    (streamId >= AUDIO_STREAM_ID_MIN && streamId <= AUDIO_STREAM_ID_MAX)
+  );
+}
 
 // ---------------------------------------------------------------------------
 // CRC-32 (PNG / ISO 3309), pure JS — no Node zlib dependency
@@ -474,6 +490,7 @@ function pushRecent(recentSteps: Map<number, number[]>, pid: number, step: numbe
  * the last few positive normal steps. A step on PID X is a jump only if
  * step > typical[X] + 45000 or step < -45000 (with fallback before samples
  * exist); then (unsigned_step - typical) is added to the shared offset.
+ * Only video (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection.
  * Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
  * PES is processed before PCR in the same packet. PTS/DTS prefix nibbles
  * are preserved.
@@ -507,20 +524,22 @@ export function fixTimestamps(data: Uint8Array): Uint8Array {
         if (parsed !== null) {
           const { pts, dts, ptsOff, dtsOff, timeline } = parsed;
           let corrected = mod33(timeline - offset);
-          const prev = prevOut.get(pid);
-          if (prev !== undefined) {
-            const step = mod33(corrected - prev);
-            const stepSigned = signedDelta(prev, corrected);
-            if (isJump(stepSigned, pid, recentSteps)) {
-              const typ = typicalFor(pid, recentSteps);
-              offset = mod33(offset + step - typ);
-              corrected = mod33(timeline - offset);
-              // Do not update recent_steps on a jump.
-            } else if (stepSigned > 0) {
-              pushRecent(recentSteps, pid, stepSigned);
+          if (detectsJumps(buf[payload + 3]!)) {
+            const prev = prevOut.get(pid);
+            if (prev !== undefined) {
+              const step = mod33(corrected - prev);
+              const stepSigned = signedDelta(prev, corrected);
+              if (isJump(stepSigned, pid, recentSteps)) {
+                const typ = typicalFor(pid, recentSteps);
+                offset = mod33(offset + step - typ);
+                corrected = mod33(timeline - offset);
+                // Do not update recent_steps on a jump.
+              } else if (stepSigned > 0) {
+                pushRecent(recentSteps, pid, stepSigned);
+              }
             }
+            prevOut.set(pid, corrected);
           }
-          prevOut.set(pid, corrected);
 
           if (pts !== null && ptsOff !== null) {
             writePts(buf, ptsOff, mod33(pts - offset), (buf[ptsOff]! >> 4) & 0xf);
