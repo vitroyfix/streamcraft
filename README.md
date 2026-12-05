@@ -307,6 +307,8 @@ Each item is ticked only once it runs and its tests pass.
 
 ## Contributing
 
+The full rules are in [CONTRIBUTING.md](CONTRIBUTING.md). The short version:
+
 - Python: standard library only. Every script is an `argparse` CLI with no hardcoded paths.
 - TypeScript: `strict` mode, no runtime dependencies.
 - Rust: `stream-core` stays pure; `stream-wasm` only wraps it.
