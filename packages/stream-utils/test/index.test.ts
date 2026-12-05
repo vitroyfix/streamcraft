@@ -1,5 +1,5 @@
 /**
- * Synthetic-byte tests for @streamcraft/stream-utils.
+ * Synthetic-byte tests for @streamstitch/stream-utils.
  * Builds PNG and MPEG-TS fixtures in-process (no media files on disk).
  */
 import assert from "node:assert/strict";

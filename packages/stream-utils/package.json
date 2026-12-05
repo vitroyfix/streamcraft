@@ -1,5 +1,5 @@
 {
-  "name": "@streamcraft/stream-utils",
+  "name": "@streamstitch/stream-utils",
   "version": "0.1.0",
   "description": "PNG carrier decoder and MPEG-TS timestamp repair (pure TypeScript)",
   "type": "module",

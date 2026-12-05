@@ -1,4 +1,4 @@
-//! Pure MPEG-TS / PNG-carrier primitives for Streamcraft.
+//! Pure MPEG-TS / PNG-carrier primitives for Streamstitch.
 //!
 //! No I/O and no external dependencies.
 

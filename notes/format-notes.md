@@ -1,4 +1,4 @@
-# MPEG-TS / PES / 90 kHz notes (Streamcraft)
+# MPEG-TS / PES / 90 kHz notes (Streamstitch)
 
 Concise reference for the formats this project walks and repairs.
 

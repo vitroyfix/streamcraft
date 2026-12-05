@@ -1,5 +1,5 @@
 /**
- * Streamcraft stream-utils: PNG carrier decoder and MPEG-TS timestamp repair.
+ * Streamstitch stream-utils: PNG carrier decoder and MPEG-TS timestamp repair.
  * Zero runtime deps. Works on Node 22.6+ and in browsers (DecompressionStream).
  */
 

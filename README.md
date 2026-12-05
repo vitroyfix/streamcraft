@@ -2,7 +2,7 @@
   <img src="assets/icon.svg" alt="Streamstitch icon" width="160">
 </p>
 
-<h1 align="center">Streamcraft</h1>
+<h1 align="center">Streamstitch</h1>
 
 <p align="center">
   Inspect, repair, and pack MPEG-TS / MP4 streams at the byte level.<br>
@@ -10,16 +10,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vitroyfix/streamcraft/actions/workflows/ci.yml"><img src="https://github.com/vitroyfix/streamcraft/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/vitroyfix/streamstitch/actions/workflows/ci.yml"><img src="https://github.com/vitroyfix/streamstitch/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
 </p>
 
 ---
 
-Streamcraft is a small toolkit for working on MPEG-TS and MP4 streams one packet (or one frame) at a time. The Python scripts are the reference implementation (standard library only). The TypeScript package `@streamcraft/stream-utils` and the Rust crate `stream-core` (with `inspect-rust`, `repair-rust`, and `encode-rust` CLIs) are ports that must match Python byte for byte.
+Streamstitch is a small toolkit for working on MPEG-TS and MP4 streams one packet (or one frame) at a time. The Python scripts are the reference implementation (standard library only). The TypeScript package `@streamstitch/stream-utils` and the Rust crate `stream-core` (with `inspect-rust`, `repair-rust`, and `encode-rust` CLIs) are ports that must match Python byte for byte.
 
 ## Why this exists
 
-MP4 stores a duration for every frame. When the DTS in an MPEG-TS stream jumps forward, a normal remux turns the gap into one very long frame, so the picture freezes while the audio keeps playing. Streamcraft finds those jumps, removes them, and remuxes with stream copy (no re-encoding).
+MP4 stores a duration for every frame. When the DTS in an MPEG-TS stream jumps forward, a normal remux turns the gap into one very long frame, so the picture freezes while the audio keeps playing. Streamstitch finds those jumps, removes them, and remuxes with stream copy (no re-encoding).
 
 ## Features
 
@@ -42,7 +42,7 @@ A **PNG carrier** is an MP4 whose video frames are PNGs that hold MPEG-TS segmen
 
 ### TypeScript
 
-Package `@streamcraft/stream-utils` (Node 22.6+, no runtime dependencies) exports:
+Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) exports:
 
 - `fixTimestamps` — MPEG-TS jump repair (Python-compatible)
 - `decodePng` — 8-bit RGB PNG decode (IDAT concat, inflate, filters 0–4)
@@ -59,8 +59,8 @@ Package `@streamcraft/stream-utils` (Node 22.6+, no runtime dependencies) export
 ## Install
 
 ```sh
-git clone https://github.com/vitroyfix/streamcraft.git
-cd streamcraft
+git clone https://github.com/vitroyfix/streamstitch.git
+cd streamstitch
 ```
 
 Requirements:
@@ -70,7 +70,7 @@ Requirements:
 - Node.js 22.6+ (for `packages/stream-utils`)
 - A stable Rust toolchain (required for `make test`)
 
-No packages are published to PyPI, npm, or crates.io yet, so everything runs from the clone.
+Nothing in this repository is published to PyPI, npm, or crates.io yet, so everything here runs from the clone.
 
 ## Quick start
 
@@ -172,7 +172,7 @@ After `cargo build --workspace`:
 # Print PTS/DTS/PCR timeline events from an MPEG-TS file.
 
 ./target/debug/repair-rust fixtures/out/jump_0p6s.ts fixtures/out/jump_0p6s.rust.ts
-# Remove large PTS/DTS/PCR jumps using the Streamcraft tsfix algorithm.
+# Remove large PTS/DTS/PCR jumps using the Streamstitch tsfix algorithm.
 
 ./target/debug/encode-rust pack [--width N] fixtures/out/clean.ts fixtures/out/clean.png
 ./target/debug/encode-rust unpack fixtures/out/clean.png fixtures/out/clean.from_png.ts
@@ -259,7 +259,7 @@ inspect/            timeline and output diagnostics   (python/, rust/)
 repair/             timestamp repair and remux        (python/, rust/)
 encode/             PNG carrier packing               (python/, rust/)
 packages/
-  stream-utils/     @streamcraft/stream-utils (Node 22.6+, no runtime deps)
+  stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
 crates/
   stream-core/      pure Rust core (TS/PES/PCR, tsfix, PNG carrier)
   stream-wasm/      WebAssembly wrapper (native build OK; wasm32 not yet verified)

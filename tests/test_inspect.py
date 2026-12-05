@@ -220,7 +220,7 @@ class TestDiagPts(unittest.TestCase):
         pid = 0x101
         pes = _build_pes(pts=1000, dts=None)
         data = _build_ts_packet(pid, payload=pes, pusi=True)
-        path = Path("/tmp/streamcraft_diag_pts_unit.ts")
+        path = Path("/tmp/streamstitch_diag_pts_unit.ts")
         path.write_bytes(data)
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -251,7 +251,7 @@ class TestDiagOut(unittest.TestCase):
 
     def test_cli_json(self):
         mp4 = _build_minimal_mp4(timescale=1000, stts_entries=[(2, 40)], track_id=7)
-        path = Path("/tmp/streamcraft_diag_out_unit.mp4")
+        path = Path("/tmp/streamstitch_diag_out_unit.mp4")
         path.write_bytes(mp4)
         buf = io.StringIO()
         with redirect_stdout(buf):

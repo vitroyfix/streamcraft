@@ -1,4 +1,4 @@
-# Contributing to Streamcraft
+# Contributing to Streamstitch
 
 These are the rules for every change to this repository: code, tests, docs, and CI. A pull request that breaks one of them will be asked to change before it is merged.
 

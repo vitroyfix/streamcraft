@@ -10,7 +10,7 @@ use stream_core::fix_timestamps;
 
 fn usage(prog: &str) {
     eprintln!("Usage: {prog} <input.ts> <output.ts>");
-    eprintln!("Remove large PTS/DTS/PCR jumps using the Streamcraft tsfix algorithm.");
+    eprintln!("Remove large PTS/DTS/PCR jumps using the Streamstitch tsfix algorithm.");
 }
 
 fn main() -> ExitCode {

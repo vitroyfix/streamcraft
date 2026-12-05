@@ -81,7 +81,7 @@ def _run_node_ts(runner: Path, cmd: str, input_path: Path, output_path: Path) ->
 class TestCrossLanguage(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmpdir = tempfile.TemporaryDirectory(prefix="streamcraft_cross_")
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="streamstitch_cross_")
         cls.fx = Path(cls._tmpdir.name)
         write_cross_fixtures(cls.fx)
         cls.runner = _write_ts_runner(cls.fx) if _node_available() else None
