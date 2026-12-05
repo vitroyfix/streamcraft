@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" alt="Streamcraft icon" width="160">
+  <img src="assets/icon.svg" alt="Streamstitch icon" width="160">
 </p>
 
 <h1 align="center">Streamcraft</h1>
