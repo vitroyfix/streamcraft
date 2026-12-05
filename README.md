@@ -276,6 +276,8 @@ notes/              debugging log and format notes
 - The PNG carrier has no encryption or authentication. PNG chunk CRCs and the gzip CRC-32 catch accidental corruption, but nothing protects against deliberate tampering.
 - `crates/stream-wasm` compiles natively, but the wasm32 build has not been verified.
 - `fix_video.py` and `pack_png_ts.py pack` / `unpack` call `ffmpeg`, so it must be on `PATH`.
+- `tsfix` can damage healthy streams that carry sparse or irregular timestamp tracks (for example subtitles or metadata on stream id 0xBD or 0xFD). Large gaps between cues are mistaken for splices.
+- PNG carrier unpack does not limit decompressed size or declared payload length, so a crafted carrier can force very large allocations.
 
 ## Roadmap
 
@@ -304,6 +306,12 @@ Each item is ticked only once it runs and its tests pass.
 **Tooling**
 - [x] `Makefile`: `make test` runs every suite
 - [x] `.github/workflows/ci.yml`: CI for all three languages
+
+**Hardening**
+- [ ] tsfix: only video/audio stream ids detect jumps; every PID carrying PTS/DTS still receives the shared offset
+- [ ] PNG carrier unpack: cap inflated size and declared payload length in Python, TypeScript and Rust
+- [ ] Rust PNG decoder: checked arithmetic on header-derived sizes; validate compression and filter bytes
+- [ ] Test: natural 33-bit rollover on a healthy stream, in all three languages
 
 ## Contributing
 
