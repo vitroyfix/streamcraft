@@ -9,9 +9,17 @@
   Python · TypeScript · Rust
 </p>
 
+<p align="center">
+  <a href="https://github.com/vitroyfix/streamcraft/actions/workflows/ci.yml"><img src="https://github.com/vitroyfix/streamcraft/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+</p>
+
 ---
 
 Streamcraft is a small toolkit for working on MPEG-TS and MP4 streams one packet (or one frame) at a time. The Python scripts are the reference implementation (standard library only). The TypeScript package `@streamcraft/stream-utils` and the Rust crate `stream-core` (with `inspect-rust`, `repair-rust`, and `encode-rust` CLIs) are ports that must match Python byte for byte.
+
+## Why this exists
+
+MP4 stores a duration for every frame. When the DTS in an MPEG-TS stream jumps forward, a normal remux turns the gap into one very long frame, so the picture freezes while the audio keeps playing. Streamcraft finds those jumps, removes them, and remuxes with stream copy (no re-encoding).
 
 ## Features
 
@@ -25,9 +33,11 @@ Streamcraft is a small toolkit for working on MPEG-TS and MP4 streams one packet
 - `repair/python/tsfix.py` — remove large PTS/DTS/PCR jumps from an MPEG-TS file in place (same packet count).
 - `repair/python/fix_video.py` — run `tsfix`, then remux to MP4 with ffmpeg stream copy (`-c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero -movflags +faststart`).
 
-### Encode (PNG carrier)
+### Pack / unpack (PNG carrier)
 
-- `encode/python/pack_png_ts.py pack` — gzip each MPEG-TS segment, embed it in 8-bit RGB PNG frame pixels (`TIKTIKPX` carrier layout), and assemble a lossless PNG-codec MP4.
+A **PNG carrier** is an MP4 whose video frames are PNGs that hold MPEG-TS segments.
+
+- `encode/python/pack_png_ts.py pack` — gzip each MPEG-TS segment, embed it in 8-bit RGB PNG frame pixels (`TIKTIKPX` layout), and assemble a lossless PNG-codec MP4.
 - `encode/python/pack_png_ts.py unpack` — extract PNG frames with `ffmpeg -c copy`, decode pixels with our own unfilter code, and write the original segment bytes.
 
 ### TypeScript
@@ -44,14 +54,23 @@ Package `@streamcraft/stream-utils` (Node 22.6+, no runtime dependencies) export
 - CLIs (built with `cargo build --workspace`): `inspect-rust`, `repair-rust`, `encode-rust`
 - `crates/stream-wasm` — thin `wasm-bindgen` wrapper; compiles natively, wasm32 build not yet verified
 
-`repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python carrier frames byte for byte, and Python decodes Rust-packed carriers.
+`repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python PNG carrier frames byte for byte, and Python unpacks Rust-packed PNG carriers.
 
-## Requirements
+## Install
+
+```sh
+git clone https://github.com/vitroyfix/streamcraft.git
+cd streamcraft
+```
+
+Requirements:
 
 - Python 3.10+
 - `ffmpeg` and `ffprobe` on `PATH`
 - Node.js 22.6+ (for `packages/stream-utils`)
 - A stable Rust toolchain (required for `make test`)
+
+No packages are published to PyPI, npm, or crates.io yet, so everything runs from the clone.
 
 ## Quick start
 
@@ -210,7 +229,7 @@ Tests and demos that need to *show* a long frame on a 64 s fixture must remux wi
 
 ## PNG carrier format
 
-The carrier is an MP4 whose video track is made of PNG frames. Each frame’s pixel data (8-bit RGB, non-interlaced) contains:
+Each PNG carrier frame’s pixel data (8-bit RGB, non-interlaced) contains:
 
 | Bytes | Content |
 |------:|---------|
@@ -219,7 +238,7 @@ The carrier is an MP4 whose video track is made of PNG frames. Each frame’s pi
 | n | Gzip blob holding one MPEG-TS segment (`mtime=0` for determinism) |
 | … | Zero padding to the end of the frame |
 
-All frames in one carrier share the same width/height (sized for the largest segment). Frames are decoded exactly: IDAT chunks are concatenated, inflated with zlib, and unfiltered (types 0–4) by our own code — never via browser canvas, which can alter pixel values under colour management.
+All frames in one PNG carrier share the same width/height (sized for the largest segment). Frames are decoded exactly: IDAT chunks are concatenated, inflated with zlib, and unfiltered (types 0–4) by our own code — never via browser canvas, which can alter pixel values under colour management.
 
 ## Testing
 
@@ -231,7 +250,7 @@ npm test --prefix packages/stream-utils
 cargo test --workspace
 ```
 
-`make test` builds the Rust workspace first, then runs the Python unittest suite, TypeScript tests, and `cargo test --workspace`. Cross-language checks (`tests/test_cross.py` + `tests/make_cross_fixtures.py`) compare TypeScript and Rust against the Python reference outputs byte for byte. Fixes are verified by measuring output files (timeline tables, `stts` durations, round-trip bytes), not by reasoning about the input alone.
+`make test` builds the Rust workspace first, then runs the Python unittest suite, TypeScript tests, and `cargo test --workspace`. Cross-language checks (`tests/test_cross.py` + `tests/make_cross_fixtures.py`) compare TypeScript and Rust against the Python reference outputs byte for byte. The tests check each fix by measuring the output files (timeline tables, `stts` durations, round-trip bytes), not by reasoning about the input alone.
 
 ## Repository layout
 
@@ -249,6 +268,14 @@ fixtures/           synthetic stream generator (fixtures/out/ is never committed
 notes/              debugging log and format notes
 .github/workflows/  CI
 ```
+
+## Known limitations
+
+- `tsfix` keeps one shared offset across all PIDs. A jump detected on one PID shifts every PID by the same amount.
+- On a cold start (no samples yet on any PID), only a large backward step counts as a jump. The first forward step sets the typical step.
+- The PNG carrier has no encryption or authentication. PNG chunk CRCs and the gzip CRC-32 catch accidental corruption, but nothing protects against deliberate tampering.
+- `crates/stream-wasm` compiles natively, but the wasm32 build has not been verified.
+- `fix_video.py` and `pack_png_ts.py pack` / `unpack` call `ffmpeg`, so it must be on `PATH`.
 
 ## Roadmap
 
